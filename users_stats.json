@@ -4,8 +4,10 @@
       "name": "‌🇯‌🇴‌🇴‌‌🇰‌🇪‌🇷",
       "username": "Hs_7w",
       "joined": "2026-11-22",
-      "last_active": "2026-12-14",
-      "downloads": 15
+      "last_active": "2026-12-15",
+      "downloads": 16,
+      "was_subscribed": false,
+      "leaver_banned": false
     },
     "5687446215": {
       "name": "​彡 Mahmoud Shabban 彡",
@@ -35,9 +37,11 @@
       "name": "Mariomaa",
       "username": "",
       "joined": "2026-11-23",
-      "last_active": "2026-12-05",
-      "downloads": 1,
-      "blocked": 0
+      "last_active": "2026-12-15",
+      "downloads": 2,
+      "blocked": 0,
+      "was_subscribed": true,
+      "leaver_banned": false
     },
     "5913316656": {
       "name": "y❤o❤s❤e❤f❤",
@@ -160,6 +164,6 @@
       "blocked": 0
     }
   },
-  "total_downloads": 19,
+  "total_downloads": 21,
   "blocked_attempts": 0
 }
