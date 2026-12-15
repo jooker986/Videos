@@ -28,9 +28,11 @@ BOT_TOKEN = os.environ.get("BOT_TOKEN", "YOUR_BOT_TOKEN_HERE")
 ADMIN_ID = int(os.environ.get("ADMIN_ID", "0"))
 USE_LOCAL_API = os.environ.get("USE_LOCAL_API", "1") == "1"
 
-# إعدادات الاشتراك الإجباري في القناة
+# إعدادات الاشتراك الإجباري والتواصل مع المطور
 FORCE_SUB_CHANNEL = "@Jookerrr98"
 FORCE_SUB_URL = "https://t.me/Jookerrr98"
+ADMIN_USERNAME = "@Jookerrr98"  # عدّل هذا السطر إذا كان يوزر حسابك الشخصي مختلفاً عن يوزر القناة
+ADMIN_CONTACT_URL = f"https://t.me/@Hs_7w"
 
 if USE_LOCAL_API:
     apihelper.API_URL = "http://localhost:8081/bot{0}/{1}"
@@ -116,19 +118,124 @@ def background_cleaner():
 
 
 # ==============================================================================
-# 3. نظام الاشتراك الإجباري في القناة (@Jookerrr98)
+# 3. إدارة الإحصائيات والمستخدمين + نظام حظر المغادرين (Thread-Safe)
 # ==============================================================================
-def is_user_subscribed(user_id: int) -> bool:
-    """التحقق من اشتراك المستخدم في القناة الإجبارية"""
-    if is_admin(user_id):
+def is_admin(user_id: int) -> bool:
+    return ADMIN_ID != 0 and user_id == ADMIN_ID
+
+
+def load_stats() -> dict:
+    with stats_lock:
+        if os.path.exists(STATS_FILE):
+            try:
+                with open(STATS_FILE, "r", encoding="utf-8") as f:
+                    return json.load(f)
+            except Exception as e:
+                logger.error(f"Failed to read stats file: {e}")
+        return {"users": {}, "total_downloads": 0, "blocked_attempts": 0}
+
+
+def save_stats(data: dict):
+    with stats_lock:
+        tmp_file = f"{STATS_FILE}.tmp"
+        with open(tmp_file, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+        os.replace(tmp_file, STATS_FILE)
+
+
+def track_user(user, increment_download=False, increment_blocked=False) -> dict:
+    stats = load_stats()
+    uid = str(user.id)
+    today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+
+    if uid not in stats["users"]:
+        stats["users"][uid] = {
+            "name": user.first_name or "User",
+            "username": user.username or "",
+            "joined": today,
+            "last_active": today,
+            "downloads": 0,
+            "blocked": 0,
+            "was_subscribed": False,
+            "leaver_banned": False
+        }
+    else:
+        stats["users"][uid]["last_active"] = today
+        if user.first_name:
+            stats["users"][uid]["name"] = user.first_name
+        if user.username:
+            stats["users"][uid]["username"] = user.username
+        stats["users"][uid].setdefault("was_subscribed", False)
+        stats["users"][uid].setdefault("leaver_banned", False)
+
+    if increment_download:
+        stats["users"][uid]["downloads"] = stats["users"][uid].get("downloads", 0) + 1
+        stats["total_downloads"] = stats.get("total_downloads", 0) + 1
+
+    if increment_blocked:
+        stats["users"][uid]["blocked"] = stats["users"][uid].get("blocked", 0) + 1
+        stats["blocked_attempts"] = stats.get("blocked_attempts", 0) + 1
+
+    save_stats(stats)
+    return stats
+
+
+def set_user_leaver_ban(user_id: int, banned: bool) -> bool:
+    stats = load_stats()
+    uid = str(user_id)
+    if uid in stats["users"]:
+        stats["users"][uid]["leaver_banned"] = banned
+        if not banned:
+            # إعادة ضبط حالة الاشتراك ليبدأ من جديد بعد فك الحظر
+            stats["users"][uid]["was_subscribed"] = False
+        save_stats(stats)
         return True
+    return False
+
+
+# ==============================================================================
+# 4. نظام الاشتراك الإجباري وحظر من يغادر القناة نهائياً
+# ==============================================================================
+def check_user_access(user_id: int) -> str:
+    """
+    تُرجع حالة صلاحية المستخدم:
+    - 'ok'           : مشترك ومسموح له بالاستخدام
+    - 'not_sub'      : لم يشترك في القناة بعد
+    - 'leaver_banned': كان مشتركاً وخرج من القناة (محظور حتى يفك الأدمن حظره)
+    """
+    if is_admin(user_id):
+        return "ok"
+
+    stats = load_stats()
+    uid = str(user_id)
+    user_record = stats.get("users", {}).get(uid, {})
+
+    # 1. إذا كان محظوراً مسبقاً بسبب الخروج من القناة، يُمنع حتى لو عاد واشترك
+    if user_record.get("leaver_banned"):
+        return "leaver_banned"
+
+    # 2. فحص حالة الاشتراك الحالية في القناة
     try:
         member = bot.get_chat_member(FORCE_SUB_CHANNEL, user_id)
-        return member.status in ("member", "administrator", "creator")
+        is_member = member.status in ("member", "administrator", "creator")
     except Exception as e:
         logger.warning(f"Force-sub check failed for {user_id}: {e}")
-        # في حال لم يكن البوت مشرفاً في القناة بعد أو تعذر الاتصال، نمرر المستخدم لتجنب تعطل البوت
-        return True
+        return "ok"
+
+    if is_member:
+        # تسجيل أنه اشترك في القناة لمتابعته مستقبلاً
+        if uid in stats["users"] and not stats["users"][uid].get("was_subscribed"):
+            stats["users"][uid]["was_subscribed"] = True
+            save_stats(stats)
+        return "ok"
+    else:
+        # إذا كان مسجلاً كمشترك سابقاً والآن خرج من القناة -> حظر دائم!
+        if user_record.get("was_subscribed"):
+            if uid in stats["users"]:
+                stats["users"][uid]["leaver_banned"] = True
+                save_stats(stats)
+            return "leaver_banned"
+        return "not_sub"
 
 
 def get_force_sub_markup():
@@ -140,24 +247,72 @@ def get_force_sub_markup():
     return markup
 
 
-def send_force_sub_prompt(chat_id: int, reply_to_message_id: int = None):
-    text = (
-        "⚠️ <b>عذراً، لا يمكنك استخدام البوت قبل الاشتراك في قناة البوت الرسمية!</b>\n\n"
-        f"📢 القناة: {FORCE_SUB_CHANNEL}\n\n"
-        "1️⃣ اضغط على زر <b>«اشترك في القناة أولاً»</b> بالأسفل.\n"
-        "2️⃣ بعد الاشتراك، اضغط على زر <b>«تم الاشتراك — تحقق الآن»</b>."
+def get_leaver_ban_markup():
+    markup = types.InlineKeyboardMarkup(row_width=1)
+    markup.add(
+        types.InlineKeyboardButton(f"📩 تواصل مع المطور ({ADMIN_USERNAME})", url=ADMIN_CONTACT_URL)
     )
-    bot.send_message(
-        chat_id,
-        text,
-        parse_mode="HTML",
-        reply_to_message_id=reply_to_message_id,
-        reply_markup=get_force_sub_markup()
-    )
+    return markup
+
+
+def send_access_denied_prompt(chat_id: int, user_id: int, status: str, reply_to_message_id: int = None):
+    if status == "leaver_banned":
+        text = (
+            "🚫 <b>تم حظرك من استخدام البوت نهائياً!</b>\n\n"
+            f"❌ السبب: مغادرتك لقناة البوت ({FORCE_SUB_CHANNEL}) بعد الاشتراك.\n"
+            "⚠️ <i>حتى لو قمت بالاشتراك في القناة مرة أخرى، لن يعمل البوت معك إلا بعد موافقة المطور وفك الحظر يدوياً.</i>\n\n"
+            f"👤 للتواصل وطلب فك الحظر: {ADMIN_USERNAME}\n"
+            f"🆔 الآيدي الخاص بك (أرسله للمطور): <code>{user_id}</code>"
+        )
+        bot.send_message(
+            chat_id,
+            text,
+            parse_mode="HTML",
+            reply_to_message_id=reply_to_message_id,
+            reply_markup=get_leaver_ban_markup()
+        )
+    else:
+        text = (
+            "⚠️ <b>عذراً، لا يمكنك استخدام البوت قبل الاشتراك في قناة البوت الرسمية!</b>\n\n"
+            f"📢 القناة: {FORCE_SUB_CHANNEL}\n"
+            "⚠️ <i>تنبيه هام: في حال اشتراكك ثم مغادرتك للقناة لاحقاً، سيتم حظرك تلقائياً من البوت.</i>\n\n"
+            "1️⃣ اضغط على زر <b>«اشترك في القناة أولاً»</b> بالأسفل.\n"
+            "2️⃣ بعد الاشتراك، اضغط على زر <b>«تم الاشتراك — تحقق الآن»</b>."
+        )
+        bot.send_message(
+            chat_id,
+            text,
+            parse_mode="HTML",
+            reply_to_message_id=reply_to_message_id,
+            reply_markup=get_force_sub_markup()
+        )
+
+
+# مراقبة فورية لمغادرة الأعضاء من القناة (تعمل تلقائياً إذا كان البوت مشرفاً في القناة)
+@bot.chat_member_handler()
+def handle_channel_member_update(update: types.ChatMemberUpdated):
+    try:
+        chat_username = f"@{update.chat.username}" if update.chat.username else ""
+        if chat_username.lower() != FORCE_SUB_CHANNEL.lower():
+            return
+
+        user = update.new_chat_member.user
+        if user.is_bot or is_admin(user.id):
+            return
+
+        old_status = update.old_chat_member.status
+        new_status = update.new_chat_member.status
+
+        if old_status in ("member", "administrator", "creator") and new_status in ("left", "kicked"):
+            track_user(user)
+            set_user_leaver_ban(user.id, True)
+            logger.info(f"User {user.id} left {FORCE_SUB_CHANNEL} and was permanently banned from the bot.")
+    except Exception as e:
+        logger.error(f"Error in chat_member_handler: {e}")
 
 
 # ==============================================================================
-# 4. معالجة الروابط والفلترة الأمنية (NSFW Filter)
+# 5. معالجة الروابط والفلترة الأمنية (NSFW Filter)
 # ==============================================================================
 def extract_youtube_id(url: str):
     patterns = [
@@ -224,7 +379,7 @@ def is_nsfw_metadata(info: dict) -> bool:
 
 
 # ==============================================================================
-# 5. إعدادات yt-dlp واستخراج الجودات بدقة عالية
+# 6. إعدادات yt-dlp واستخراج الجودات بدقة عالية
 # ==============================================================================
 def get_base_ydl_opts() -> dict:
     has_cookies = os.path.exists(COOKIES_FILE) and os.path.getsize(COOKIES_FILE) > 0
@@ -358,72 +513,14 @@ def generate_clean_sites_file():
 
 
 # ==============================================================================
-# 6. إدارة الإحصائيات والمستخدمين (Thread-Safe)
-# ==============================================================================
-def is_admin(user_id: int) -> bool:
-    return ADMIN_ID != 0 and user_id == ADMIN_ID
-
-
-def load_stats() -> dict:
-    with stats_lock:
-        if os.path.exists(STATS_FILE):
-            try:
-                with open(STATS_FILE, "r", encoding="utf-8") as f:
-                    return json.load(f)
-            except Exception as e:
-                logger.error(f"Failed to read stats file: {e}")
-        return {"users": {}, "total_downloads": 0, "blocked_attempts": 0}
-
-
-def save_stats(data: dict):
-    with stats_lock:
-        tmp_file = f"{STATS_FILE}.tmp"
-        with open(tmp_file, "w", encoding="utf-8") as f:
-            json.dump(data, f, ensure_ascii=False, indent=2)
-        os.replace(tmp_file, STATS_FILE)
-
-
-def track_user(user, increment_download=False, increment_blocked=False) -> dict:
-    stats = load_stats()
-    uid = str(user.id)
-    today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-
-    if uid not in stats["users"]:
-        stats["users"][uid] = {
-            "name": user.first_name or "User",
-            "username": user.username or "",
-            "joined": today,
-            "last_active": today,
-            "downloads": 0,
-            "blocked": 0
-        }
-    else:
-        stats["users"][uid]["last_active"] = today
-        if user.first_name:
-            stats["users"][uid]["name"] = user.first_name
-        if user.username:
-            stats["users"][uid]["username"] = user.username
-
-    if increment_download:
-        stats["users"][uid]["downloads"] = stats["users"][uid].get("downloads", 0) + 1
-        stats["total_downloads"] = stats.get("total_downloads", 0) + 1
-
-    if increment_blocked:
-        stats["users"][uid]["blocked"] = stats["users"][uid].get("blocked", 0) + 1
-        stats["blocked_attempts"] = stats.get("blocked_attempts", 0) + 1
-
-    save_stats(stats)
-    return stats
-
-
-# ==============================================================================
 # 7. القوائم والواجهات التفاعلية (UI Keyboards & Templates)
 # ==============================================================================
 def get_start_markup(user_id: int):
     markup = types.InlineKeyboardMarkup(row_width=1)
     markup.add(
         types.InlineKeyboardButton("🌐 المواقع المدعومة (القائمة الكاملة)", callback_data="show_sites"),
-        types.InlineKeyboardButton("📢 قناة البوت الرسمية", url=FORCE_SUB_URL)
+        types.InlineKeyboardButton("📢 قناة البوت الرسمية", url=FORCE_SUB_URL),
+        types.InlineKeyboardButton(f"👨‍💻 المطور ({ADMIN_USERNAME})", url=ADMIN_CONTACT_URL)
     )
     if is_admin(user_id):
         markup.add(types.InlineKeyboardButton("🔐 لوحة تحكم الأدمن", callback_data="admin_panel"))
@@ -438,9 +535,12 @@ def get_admin_panel_markup():
     )
     markup.add(
         types.InlineKeyboardButton("🚫 سجل المحظورين", callback_data="admin_blocked"),
-        types.InlineKeyboardButton("📢 إذاعة رسالة", callback_data="admin_broadcast")
+        types.InlineKeyboardButton("🔓 فك حظر مستخدم", callback_data="admin_unban")
     )
-    markup.add(types.InlineKeyboardButton("📥 نسخة الإحصائيات", callback_data="admin_backup"))
+    markup.add(
+        types.InlineKeyboardButton("📢 إذاعة رسالة", callback_data="admin_broadcast"),
+        types.InlineKeyboardButton("📥 نسخة الإحصائيات", callback_data="admin_backup")
+    )
     markup.add(types.InlineKeyboardButton("🔙 رجوع للبداية", callback_data="back_start"))
     return markup
 
@@ -485,8 +585,9 @@ def cmd_start(message):
     admin_states.pop(message.from_user.id, None)
     track_user(message.from_user)
 
-    if not is_user_subscribed(message.from_user.id):
-        send_force_sub_prompt(message.chat.id, message.message_id)
+    access = check_user_access(message.from_user.id)
+    if access != "ok":
+        send_access_denied_prompt(message.chat.id, message.from_user.id, access, message.message_id)
         return
 
     bot.reply_to(
@@ -500,8 +601,9 @@ def cmd_start(message):
 @bot.message_handler(commands=["sites"])
 def cmd_sites(message):
     track_user(message.from_user)
-    if not is_user_subscribed(message.from_user.id):
-        send_force_sub_prompt(message.chat.id, message.message_id)
+    access = check_user_access(message.from_user.id)
+    if access != "ok":
+        send_access_denied_prompt(message.chat.id, message.from_user.id, access, message.message_id)
         return
 
     markup = types.InlineKeyboardMarkup(row_width=1)
@@ -525,10 +627,28 @@ def cmd_admin(message):
     )
 
 
+@bot.message_handler(commands=["unban"])
+def cmd_unban(message):
+    if not is_admin(message.from_user.id):
+        return
+    parts = message.text.strip().split()
+    if len(parts) < 2 or not parts[1].isdigit():
+        bot.reply_to(message, "⚠️ اكتب الأمر متبوعاً بالآيدي، مثال:\n<code>/unban 123456789</code>", parse_mode="HTML")
+        return
+
+    target_id = int(parts[1])
+    if set_user_leaver_ban(target_id, False):
+        bot.reply_to(message, f"✅ تم فك الحظر عن المستخدم <code>{target_id}</code> بنجاح. يمكنه الآن الاشتراك واستخدام البوت.", parse_mode="HTML")
+    else:
+        bot.reply_to(message, f"❌ لم يتم العثور على المستخدم <code>{target_id}</code> في السجلات.", parse_mode="HTML")
+
+
 @bot.callback_query_handler(func=lambda call: call.data == "check_sub")
 def handle_check_subscription(call):
     uid = call.from_user.id
-    if is_user_subscribed(uid):
+    access = check_user_access(uid)
+
+    if access == "ok":
         bot.answer_callback_query(call.id, "✅ تم التحقق من اشتراكك بنجاح!")
         bot.edit_message_text(
             get_welcome_text(),
@@ -536,6 +656,23 @@ def handle_check_subscription(call):
             message_id=call.message.message_id,
             parse_mode="HTML",
             reply_markup=get_start_markup(uid)
+        )
+    elif access == "leaver_banned":
+        bot.answer_callback_query(
+            call.id,
+            f"🚫 أنت محظور بسبب مغادرة القناة سابقاً! تواصل مع {ADMIN_USERNAME} لفك الحظر.",
+            show_alert=True
+        )
+        bot.edit_message_text(
+            "🚫 <b>تم حظرك من استخدام البوت نهائياً!</b>\n\n"
+            f"❌ السبب: مغادرتك لقناة البوت ({FORCE_SUB_CHANNEL}) بعد الاشتراك.\n"
+            "⚠️ <i>حتى لو قمت بالاشتراك في القناة مرة أخرى، لن يعمل البوت معك إلا بعد موافقة المطور وفك الحظر يدوياً.</i>\n\n"
+            f"👤 للتواصل وطلب فك الحظر: {ADMIN_USERNAME}\n"
+            f"🆔 الآيدي الخاص بك: <code>{uid}</code>",
+            chat_id=call.message.chat.id,
+            message_id=call.message.message_id,
+            parse_mode="HTML",
+            reply_markup=get_leaver_ban_markup()
         )
     else:
         bot.answer_callback_query(
@@ -547,15 +684,20 @@ def handle_check_subscription(call):
 
 @bot.callback_query_handler(func=lambda call: call.data in {
     "show_sites", "download_all_sites", "back_start", "admin_panel", "admin_stats",
-    "admin_users", "admin_blocked", "admin_broadcast", "admin_backup", "cancel_broadcast"
+    "admin_users", "admin_blocked", "admin_unban", "admin_broadcast", "admin_backup", "cancel_admin_action"
 })
 def handle_menu_callbacks(call):
     uid = call.from_user.id
     data = call.data
 
-    if data in {"show_sites", "download_all_sites"} and not is_user_subscribed(uid):
-        bot.answer_callback_query(call.id, "⚠️ اشترك في القناة أولاً!", show_alert=True)
-        return
+    if data in {"show_sites", "download_all_sites"}:
+        access = check_user_access(uid)
+        if access == "leaver_banned":
+            bot.answer_callback_query(call.id, f"🚫 أنت محظور لمغادرة القناة! تواصل مع {ADMIN_USERNAME}", show_alert=True)
+            return
+        elif access != "ok":
+            bot.answer_callback_query(call.id, "⚠️ اشترك في القناة أولاً!", show_alert=True)
+            return
 
     if data == "show_sites":
         markup = types.InlineKeyboardMarkup(row_width=1)
@@ -621,6 +763,7 @@ def handle_menu_callbacks(call):
         total_users = len(users)
         active_today = sum(1 for u in users.values() if u.get("last_active") == today)
         active_users = sum(1 for u in users.values() if u.get("downloads", 0) > 0)
+        leaver_banned_count = sum(1 for u in users.values() if u.get("leaver_banned"))
         total_downloads = stats.get("total_downloads", 0)
         blocked_attempts = stats.get("blocked_attempts", 0)
         cookies_status = "✅ مفعّلة" if (os.path.exists(COOKIES_FILE) and os.path.getsize(COOKIES_FILE) > 0) else "⚠️ غير مضافة"
@@ -631,7 +774,8 @@ def handle_menu_callbacks(call):
             f"🔥 مستخدمون فعليون (قاموا بالتحميل): <b>{active_users}</b>\n"
             f"📅 نشطون اليوم: <b>{active_today}</b>\n"
             f"📥 إجمالي التحميلات الناجحة: <b>{total_downloads}</b>\n"
-            f"🚫 محاولات تحميل محظورة (NSFW): <b>{blocked_attempts}</b>\n"
+            f"🚷 محظورون لمغادرة القناة: <b>{leaver_banned_count}</b>\n"
+            f"🚫 محاولات محتوى مخالف (NSFW): <b>{blocked_attempts}</b>\n"
             f"🍪 حالة كوكيز يوتيوب: <b>{cookies_status}</b>\n"
             f"📢 قناة الاشتراك الإجباري: {FORCE_SUB_CHANNEL}"
         )
@@ -653,7 +797,8 @@ def handle_menu_callbacks(call):
             safe_name = html.escape(info.get("name", "User"))
             uname = f"@{html.escape(info['username'])}" if info.get("username") else "بدون يوزر"
             dl_count = info.get("downloads", 0)
-            lines.append(f"• {safe_name} ({uname}) | ID: <code>{user_id}</code> | 📥 {dl_count}")
+            ban_flag = " 🚷" if info.get("leaver_banned") else ""
+            lines.append(f"• {safe_name} ({uname}) | ID: <code>{user_id}</code> | 📥 {dl_count}{ban_flag}")
 
         text = (
             f"👥 <b>آخر 15 مستخدم في البوت (من إجمالي {len(users)}):</b>\n\n"
@@ -671,19 +816,27 @@ def handle_menu_callbacks(call):
 
     elif data == "admin_blocked":
         users = stats.get("users", {})
-        violators = [(u_id, info) for u_id, info in users.items() if info.get("blocked", 0) > 0]
-        lines = []
-        for user_id, info in violators[-15:]:
-            safe_name = html.escape(info.get("name", "User"))
-            uname = f"@{html.escape(info['username'])}" if info.get("username") else "بدون يوزر"
-            blk_count = info.get("blocked", 0)
-            lines.append(f"• {safe_name} ({uname}) | ID: <code>{user_id}</code> | 🚫 {blk_count} محاولة")
+        leavers = [(u_id, info) for u_id, info in users.items() if info.get("leaver_banned")]
+        nsfw_violators = [(u_id, info) for u_id, info in users.items() if info.get("blocked", 0) > 0]
 
-        text = (
-            f"🚫 <b>سجل محاولات المحتوى المحظور (إجمالي {stats.get('blocked_attempts', 0)}):</b>\n\n"
-            + ("\n".join(lines) if lines else "✅ لا توجد أي محاولات مخالفة مسجلة.")
-        )
+        lines = []
+        if leavers:
+            lines.append("🚷 <b>محظورون بسبب مغادرة القناة:</b>")
+            for user_id, info in leavers[-15:]:
+                safe_name = html.escape(info.get("name", "User"))
+                uname = f"@{html.escape(info['username'])}" if info.get("username") else "بدون يوزر"
+                lines.append(f"• {safe_name} ({uname}) | ID: <code>{user_id}</code>")
+
+        if nsfw_violators:
+            lines.append("\n🚫 <b>محاولات محتوى مخالف (NSFW):</b>")
+            for user_id, info in nsfw_violators[-10:]:
+                safe_name = html.escape(info.get("name", "User"))
+                blk_count = info.get("blocked", 0)
+                lines.append(f"• {safe_name} | ID: <code>{user_id}</code> | 🚫 {blk_count} محاولة")
+
+        text = "\n".join(lines) if lines else "✅ لا يوجد أي مستخدمين محظورين حالياً."
         markup = types.InlineKeyboardMarkup()
+        markup.add(types.InlineKeyboardButton("🔓 فك حظر مستخدم", callback_data="admin_unban"))
         markup.add(types.InlineKeyboardButton("🔙 رجوع للوحة التحكم", callback_data="admin_panel"))
         bot.edit_message_text(
             text,
@@ -693,10 +846,23 @@ def handle_menu_callbacks(call):
             reply_markup=markup
         )
 
+    elif data == "admin_unban":
+        admin_states[uid] = "waiting_unban_id"
+        markup = types.InlineKeyboardMarkup()
+        markup.add(types.InlineKeyboardButton("❌ إلغاء", callback_data="cancel_admin_action"))
+        bot.edit_message_text(
+            "🔓 <b>فك الحظر عن مستخدم:</b>\n\n"
+            "أرسل الآن رقم الآيدي (ID) الخاص بالمستخدم الذي تريد فك الحظر عنه:",
+            chat_id=call.message.chat.id,
+            message_id=call.message.message_id,
+            parse_mode="HTML",
+            reply_markup=markup
+        )
+
     elif data == "admin_broadcast":
         admin_states[uid] = "waiting_broadcast"
         markup = types.InlineKeyboardMarkup()
-        markup.add(types.InlineKeyboardButton("❌ إلغاء الإذاعة", callback_data="cancel_broadcast"))
+        markup.add(types.InlineKeyboardButton("❌ إلغاء الإذاعة", callback_data="cancel_admin_action"))
         bot.edit_message_text(
             "📢 <b>إرسال رسالة جماعية (Broadcast):</b>\n\n"
             "أرسل الآن النص الذي تريد إرساله لجميع مستخدمي البوت:",
@@ -706,10 +872,10 @@ def handle_menu_callbacks(call):
             reply_markup=markup
         )
 
-    elif data == "cancel_broadcast":
+    elif data == "cancel_admin_action":
         admin_states.pop(uid, None)
         bot.edit_message_text(
-            "❌ تم إلغاء الإذاعة.",
+            "❌ تم إلغاء العملية.",
             chat_id=call.message.chat.id,
             message_id=call.message.message_id,
             reply_markup=get_admin_panel_markup()
@@ -729,6 +895,45 @@ def handle_menu_callbacks(call):
         return
 
     bot.answer_callback_query(call.id)
+
+
+@bot.message_handler(func=lambda m: is_admin(m.from_user.id) and admin_states.get(m.from_user.id) == "waiting_unban_id")
+def handle_admin_unban_input(message):
+    admin_states.pop(message.from_user.id, None)
+    text = (message.text or "").strip()
+    if not text.isdigit():
+        bot.reply_to(
+            message,
+            "❌ رقم الآيدي غير صحيح. يجب أن يكون أرقاماً فقط.",
+            reply_markup=get_admin_panel_markup()
+        )
+        return
+
+    target_id = int(text)
+    if set_user_leaver_ban(target_id, False):
+        bot.reply_to(
+            message,
+            f"✅ تم فك الحظر عن المستخدم <code>{target_id}</code> بنجاح! يمكنه الآن استخدام البوت بعد الاشتراك في القناة.",
+            parse_mode="HTML",
+            reply_markup=get_admin_panel_markup()
+        )
+        try:
+            bot.send_message(
+                target_id,
+                f"✅ <b>تم فك الحظر عنك من قِبل المطور ({ADMIN_USERNAME})!</b>\n\n"
+                f"اشترك في القناة ({FORCE_SUB_CHANNEL}) واضغط /start للبدء من جديد.",
+                parse_mode="HTML",
+                reply_markup=get_force_sub_markup()
+            )
+        except Exception:
+            pass
+    else:
+        bot.reply_to(
+            message,
+            f"❌ لم يتم العثور على المستخدم <code>{target_id}</code> في قاعدة البيانات.",
+            parse_mode="HTML",
+            reply_markup=get_admin_panel_markup()
+        )
 
 
 @bot.message_handler(func=lambda m: is_admin(m.from_user.id) and admin_states.get(m.from_user.id) == "waiting_broadcast")
@@ -774,8 +979,9 @@ def handle_admin_broadcast_text(message):
 def handle_url(message):
     track_user(message.from_user)
 
-    if not is_user_subscribed(message.from_user.id):
-        send_force_sub_prompt(message.chat.id, message.message_id)
+    access = check_user_access(message.from_user.id)
+    if access != "ok":
+        send_access_denied_prompt(message.chat.id, message.from_user.id, access, message.message_id)
         return
 
     url = normalize_url(message.text)
@@ -941,7 +1147,11 @@ def build_ydl_opts(choice: str, fmt_info: dict, output_template: str, progress_h
 
 @bot.callback_query_handler(func=lambda call: call.data.startswith("dl|"))
 def process_download(call):
-    if not is_user_subscribed(call.from_user.id):
+    access = check_user_access(call.from_user.id)
+    if access == "leaver_banned":
+        bot.answer_callback_query(call.id, f"🚫 أنت محظور لمغادرة القناة! تواصل مع {ADMIN_USERNAME}", show_alert=True)
+        return
+    elif access != "ok":
         bot.answer_callback_query(call.id, "⚠️ اشترك في القناة أولاً!", show_alert=True)
         return
 
@@ -1066,7 +1276,8 @@ def run_bot_forever():
             bot.infinity_polling(
                 skip_pending=True,
                 timeout=60,
-                long_polling_timeout=60
+                long_polling_timeout=60,
+                allowed_updates=["message", "callback_query", "chat_member"]
             )
             if is_shutting_down:
                 break
