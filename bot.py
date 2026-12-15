@@ -32,7 +32,7 @@ USE_LOCAL_API = os.environ.get("USE_LOCAL_API", "1") == "1"
 FORCE_SUB_CHANNEL = "@Jookerrr98"
 FORCE_SUB_URL = "https://t.me/Jookerrr98"
 ADMIN_USERNAME = "@Hs_7w"  # عدّل هذا السطر إذا كان يوزر حسابك الشخصي مختلفاً عن يوزر القناة
-ADMIN_CONTACT_URL = f"https://t.me/@Hs_7w"
+ADMIN_CONTACT_URL = "https://t.me/@Hs_7w"
 
 if USE_LOCAL_API:
     apihelper.API_URL = "http://localhost:8081/bot{0}/{1}"
