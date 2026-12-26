@@ -194,6 +194,16 @@
       "blocked": 0,
       "was_subscribed": true,
       "leaver_banned": true
+    },
+    "6873630983": {
+      "name": "『Ｋ𝑬Ｒ𝑶』",
+      "username": "kerollos211",
+      "joined": "2026-12-26",
+      "last_active": "2026-12-26",
+      "downloads": 0,
+      "blocked": 0,
+      "was_subscribed": false,
+      "leaver_banned": true
     }
   },
   "total_downloads": 25,
